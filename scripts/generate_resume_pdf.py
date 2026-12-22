@@ -3,13 +3,24 @@
 Rebuilds the resume PDF from structured content below, replicating the
 existing visual design (ReportLab canvas, red-accent section rules, red
 bullet squares, bordered skill-tag pills) while enforcing:
+  - double (2.0x) line spacing for summary, bullets, project descriptions,
+    and skills text; headings, names, and the contact line keep their own
+    (tighter) spacing
   - no overlap between project descriptions and their tag pills
   - minimum 9.5pt font size everywhere
-  - 1.35 line spacing, 0.75in margins
+  - 0.75in margins
   - 14pt above / 6pt below each section heading
-  - 8pt between bullets, 12pt between experience entries and projects
+  - at least 12pt between entries (jobs and projects)
   - page breaks only between sections/entries, never mid-entry
+  - a footer (chamb.dev | github.com/chambsec | linkedin.com/in/chambsec)
+    and "Page X of Y" on every page
+
+Uses a two-pass render: the first pass runs the full layout against a
+throwaway buffer purely to count total pages, then the second pass renders
+the real file now that "Page X of Y" can be stamped on every page.
 """
+
+import io
 
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
@@ -18,7 +29,9 @@ from reportlab.pdfbase.pdfmetrics import stringWidth
 PAGE_W, PAGE_H = letter  # 612 x 792
 MARGIN = 54.0  # 0.75in
 CONTENT_W = PAGE_W - 2 * MARGIN
-LINE_SPACING = 1.35
+
+HEADING_LINE_SPACING = 1.35  # headings, names, titles, meta lines, contact line
+BODY_LINE_SPACING = 2.0  # summary, bullets, project descriptions, skills text
 
 TEXT = (0x1F / 255, 0x23 / 255, 0x28 / 255)
 MUTED = (0x63 / 255, 0x6C / 255, 0x76 / 255)
@@ -51,6 +64,10 @@ PROJECT_DESC_TAGS_GAP = 8
 BULLET_INDENT = 14
 BULLET_SQUARE = 4
 
+# Reserved strip at the bottom of every page for the divider + footer line +
+# page-number line, kept clear of the main content margin.
+FOOTER_BLOCK_H = 40
+
 OUT_PATH = "chris-chambers-resume.pdf"
 
 
@@ -71,22 +88,80 @@ def wrap_text(text, font, size, max_width):
     return lines
 
 
+def pdf_y(top_down_y):
+    return PAGE_H - top_down_y
+
+
+def draw_footer(c, page_num, total_pages):
+    """Draws the divider, footer links, and page number for the page that is
+    about to be finalized. Operates in absolute page coordinates, independent
+    of wherever the Flow cursor ended up."""
+    zone_top = PAGE_H - MARGIN - FOOTER_BLOCK_H
+    line_y = zone_top + 10
+    c.setStrokeColorRGB(*BORDER)
+    c.setLineWidth(0.5)
+    c.line(MARGIN, pdf_y(line_y), PAGE_W - MARGIN, pdf_y(line_y))
+
+    footer_text = "chamb.dev  |  github.com/chambsec  |  linkedin.com/in/chambsec"
+    text_y = line_y + 14
+    total_w = stringWidth(footer_text, FONT, FOOTER_SIZE)
+    fx = (PAGE_W - total_w) / 2
+    c.setFont(FONT, FOOTER_SIZE)
+    c.setFillColorRGB(*MUTED)
+    c.drawString(fx, pdf_y(text_y + FOOTER_SIZE * 0.78), footer_text)
+
+    footer_links = [
+        ("chamb.dev", "https://chamb.dev"),
+        ("github.com/chambsec", "https://github.com/chambsec"),
+        ("linkedin.com/in/chambsec", "https://linkedin.com/in/chambsec"),
+    ]
+    sep = "  |  "
+    cx = fx
+    for i, (label, url) in enumerate(footer_links):
+        w = stringWidth(label, FONT, FOOTER_SIZE)
+        c.linkURL(
+            url,
+            (cx, pdf_y(text_y + 2), cx + w, pdf_y(text_y - FOOTER_SIZE)),
+            relative=0,
+            thickness=0,
+        )
+        cx += w
+        if i < len(footer_links) - 1:
+            cx += stringWidth(sep, FONT, FOOTER_SIZE)
+
+    page_label = f"Page {page_num} of {total_pages}"
+    page_y = text_y + 14
+    pw = stringWidth(page_label, FONT, FOOTER_SIZE)
+    px = (PAGE_W - pw) / 2
+    c.setFont(FONT, FOOTER_SIZE)
+    c.setFillColorRGB(*DIM)
+    c.drawString(px, pdf_y(page_y + FOOTER_SIZE * 0.78), page_label)
+
+
 class Flow:
-    def __init__(self, c):
+    def __init__(self, c, total_pages):
         self.c = c
+        self.total_pages = total_pages  # None during the counting pass
         self.y = MARGIN  # distance-from-top cursor, top-down
         self.page_has_content = False
+        self.page_num = 1
+        self.bottom_limit = PAGE_H - MARGIN - FOOTER_BLOCK_H
 
     def pdf_y(self, top_down_y):
         return PAGE_H - top_down_y
 
     def new_page(self):
+        draw_footer(self.c, self.page_num, self.total_pages or self.page_num)
         self.c.showPage()
+        self.page_num += 1
         self.y = MARGIN
         self.page_has_content = False
 
+    def finish(self):
+        draw_footer(self.c, self.page_num, self.total_pages or self.page_num)
+
     def ensure_room(self, height):
-        if self.y + height > PAGE_H - MARGIN and self.page_has_content:
+        if self.y + height > self.bottom_limit and self.page_has_content:
             self.new_page()
 
     def draw_text(self, x, size, text, font=FONT, color=TEXT):
@@ -115,15 +190,11 @@ class Flow:
         self.c.line(MARGIN, py, PAGE_W - MARGIN, py)
 
 
-def section_height(heading_lines_px, body_px):
-    return heading_lines_px + body_px
-
-
-def entry_total_height(title_lines, meta_lines, bullets_wrapped):
-    h = JOB_TITLE_SIZE * LINE_SPACING  # title/date row
-    h += META_SIZE * LINE_SPACING  # org row
+def entry_total_height(bullets_wrapped):
+    h = JOB_TITLE_SIZE * HEADING_LINE_SPACING  # title/date row
+    h += META_SIZE * HEADING_LINE_SPACING  # org row
     for lines in bullets_wrapped:
-        h += len(lines) * BODY_SIZE * LINE_SPACING
+        h += len(lines) * BODY_SIZE * BODY_LINE_SPACING
         h += BULLET_GAP
     if bullets_wrapped:
         h -= BULLET_GAP  # no trailing gap after last bullet
@@ -131,30 +202,33 @@ def entry_total_height(title_lines, meta_lines, bullets_wrapped):
 
 
 def project_total_height(desc_lines, tag_rows):
-    h = PROJECT_NAME_SIZE * LINE_SPACING  # name/link row
-    h += len(desc_lines) * BODY_SIZE * LINE_SPACING
+    h = PROJECT_NAME_SIZE * HEADING_LINE_SPACING  # name/link row
+    h += len(desc_lines) * BODY_SIZE * BODY_LINE_SPACING
     h += PROJECT_DESC_TAGS_GAP
     h += tag_rows * (TAG_SIZE + 7) + max(0, tag_rows - 1) * 4
     return h
 
 
 def edu_total_height(detail_present):
-    h = EDU_DEGREE_SIZE * LINE_SPACING
-    h += META_SIZE * LINE_SPACING
+    h = EDU_DEGREE_SIZE * HEADING_LINE_SPACING
+    h += META_SIZE * HEADING_LINE_SPACING
     if detail_present:
-        h += META_SIZE * LINE_SPACING
+        h += META_SIZE * HEADING_LINE_SPACING
     return h
 
 
 def cert_total_height():
-    return CERT_NAME_SIZE * LINE_SPACING + META_SIZE * LINE_SPACING
+    return CERT_NAME_SIZE * HEADING_LINE_SPACING + META_SIZE * HEADING_LINE_SPACING
 
 
-def main():
-    c = canvas.Canvas(OUT_PATH, pagesize=letter)
+def render(total_pages, dest):
+    """Runs the full resume layout. `dest` is a filename or file-like object.
+    `total_pages` is None for the counting pass (page numbers are not yet
+    known); returns the number of pages actually produced."""
+    c = canvas.Canvas(dest, pagesize=letter)
     c.setTitle("Chris Chambers Resume")
     c.setAuthor("Chris Chambers")
-    f = Flow(c)
+    f = Flow(c, total_pages)
 
     # ---- Header ----
     f.draw_text(MARGIN, NAME_SIZE, "Chris Chambers", font=FONT_B, color=TEXT)
@@ -169,7 +243,6 @@ def main():
     contact = "chambersjamar@gmail.com  |  chamb.dev  |  linkedin.com/in/chambsec  |  github.com/chambsec"
     f.draw_text(MARGIN, SUBTITLE_SIZE, contact, color=RED)
 
-    # contact links
     parts = [
         ("chambersjamar@gmail.com", "mailto:chambersjamar@gmail.com"),
         ("chamb.dev", "https://chamb.dev"),
@@ -190,23 +263,24 @@ def main():
     f.y += SECTION_GAP_BEFORE
     f.page_has_content = True
 
-    def section_heading(title):
-        f.ensure_room(SECTION_HEADER_SIZE * LINE_SPACING + SECTION_GAP_AFTER + 20)
+    def section_heading(title, first_block_h=0):
+        heading_h = SECTION_HEADER_SIZE * 1.1 + SECTION_GAP_AFTER
+        f.ensure_room(heading_h + first_block_h)
         f.draw_text(MARGIN, SECTION_HEADER_SIZE, title, font=FONT_B, color=RED)
         f.y += SECTION_HEADER_SIZE * 1.1
         f.hline(RED, 0.75)
         f.y += SECTION_GAP_AFTER
         f.page_has_content = True
 
-    def job_entry(title, dates, org, bullets, link_url=None):
+    def job_entry(title, dates, org, bullets):
         wrapped = [wrap_text(b, FONT, BODY_SIZE, CONTENT_W - BULLET_INDENT) for b in bullets]
-        h = entry_total_height([title], [org], wrapped)
+        h = entry_total_height(wrapped)
         f.ensure_room(h)
         f.draw_text(MARGIN, JOB_TITLE_SIZE, title, font=FONT_B, color=TEXT)
         f.draw_text_right(PAGE_W - MARGIN, META_SIZE, dates, color=MUTED)
-        f.y += JOB_TITLE_SIZE * LINE_SPACING
+        f.y += JOB_TITLE_SIZE * HEADING_LINE_SPACING
         f.draw_text(MARGIN, META_SIZE, org, color=TEXT)
-        f.y += META_SIZE * LINE_SPACING
+        f.y += META_SIZE * HEADING_LINE_SPACING
         for i, lines in enumerate(wrapped):
             for j, line in enumerate(lines):
                 f.draw_text(MARGIN + BULLET_INDENT, BODY_SIZE, line, color=MUTED)
@@ -221,14 +295,13 @@ def main():
                         fill=1,
                         stroke=0,
                     )
-                f.y += BODY_SIZE * LINE_SPACING
+                f.y += BODY_SIZE * BODY_LINE_SPACING
             if i < len(wrapped) - 1:
                 f.y += BULLET_GAP
         f.y += ENTRY_GAP
 
     def project_entry(name, link_label, link_url, desc, tags):
         desc_lines = wrap_text(desc, FONT, BODY_SIZE, CONTENT_W)
-        # lay out tag pills into rows
         rows = []
         row = []
         row_w = 0
@@ -254,11 +327,11 @@ def main():
         f.draw_text(link_x, SUBTITLE_SIZE, link_label, color=RED)
         link_w = stringWidth(link_label, FONT, SUBTITLE_SIZE)
         f.link(link_x, f.y - SUBTITLE_SIZE, link_x + link_w, f.y + 2, link_url)
-        f.y += PROJECT_NAME_SIZE * LINE_SPACING
+        f.y += PROJECT_NAME_SIZE * HEADING_LINE_SPACING
 
         for line in desc_lines:
             f.draw_text(MARGIN, BODY_SIZE, line, color=MUTED)
-            f.y += BODY_SIZE * LINE_SPACING
+            f.y += BODY_SIZE * BODY_LINE_SPACING
 
         f.y += PROJECT_DESC_TAGS_GAP
 
@@ -290,12 +363,12 @@ def main():
         f.ensure_room(h + 8)
         f.draw_text(MARGIN, EDU_DEGREE_SIZE, degree, font=FONT_B, color=TEXT)
         f.draw_text_right(PAGE_W - MARGIN, META_SIZE, year, color=MUTED)
-        f.y += EDU_DEGREE_SIZE * LINE_SPACING
+        f.y += EDU_DEGREE_SIZE * HEADING_LINE_SPACING
         f.draw_text(MARGIN, META_SIZE, school, color=MUTED)
-        f.y += META_SIZE * LINE_SPACING
+        f.y += META_SIZE * HEADING_LINE_SPACING
         if detail:
             f.draw_text(MARGIN, META_SIZE, detail, color=DIM)
-            f.y += META_SIZE * LINE_SPACING
+            f.y += META_SIZE * HEADING_LINE_SPACING
         f.y += 8
 
     def cert_entry(name, status, status_color, org):
@@ -305,11 +378,10 @@ def main():
         status_x = MARGIN + stringWidth(name, FONT_B, CERT_NAME_SIZE) + 10
         f.draw_text(status_x, META_SIZE, status, color=status_color)
         f.draw_text_right(PAGE_W - MARGIN, META_SIZE, org, color=MUTED)
-        f.y += CERT_NAME_SIZE * LINE_SPACING
+        f.y += CERT_NAME_SIZE * HEADING_LINE_SPACING
         f.y += 6
 
     # ---- Summary ----
-    section_heading("SUMMARY")
     summary = (
         "Cybersecurity professional with 10+ years in healthcare technology and regulated environments. "
         "Combines GRC principles and compliance frameworks (HIPAA, NIST 800-53, ISO 27001) with hands-on AWS "
@@ -318,25 +390,27 @@ def main():
         "systems these controls protect."
     )
     lines = wrap_text(summary, FONT, BODY_SIZE, CONTENT_W)
-    f.ensure_room(len(lines) * BODY_SIZE * LINE_SPACING)
+    section_heading("SUMMARY", len(lines) * BODY_SIZE * BODY_LINE_SPACING)
     for line in lines:
         f.draw_text(MARGIN, BODY_SIZE, line, color=MUTED)
-        f.y += BODY_SIZE * LINE_SPACING
+        f.y += BODY_SIZE * BODY_LINE_SPACING
     f.y += SECTION_GAP_BEFORE - 8
 
     # ---- Experience ----
-    section_heading("EXPERIENCE")
+    preceptor_bullets = [
+        "Supervise, instruct and evaluate radiography students at an assigned clinical affiliate site, teaching Clinical Education I and III (RAD 1127, RAD 2127).",
+        "Conduct site orientation for new students, maintain the schedule of student assignments, and document competency levels on radiographic procedures.",
+        "Lead image critique sessions, provide ongoing feedback, and deliver remediation when student performance requires it.",
+        "Compile data and prepare periodic reports for the Clinical Coordinator, and take part in program meetings and accreditation and assessment activities.",
+    ]
+    preceptor_wrapped = [wrap_text(b, FONT, BODY_SIZE, CONTENT_W - BULLET_INDENT) for b in preceptor_bullets]
+    section_heading("EXPERIENCE", entry_total_height(preceptor_wrapped))
 
     job_entry(
         "Clinical Preceptor, Radiologic Sciences Program (Part-Time)",
         "Sep 2026 - Present",
         "St. John's University, College of Pharmacy and Health Sciences · Clinical site: NYU Brooklyn Hospital",
-        [
-            "Supervise, instruct and evaluate radiography students at an assigned clinical affiliate site, teaching Clinical Education I and III (RAD 1127, RAD 2127).",
-            "Conduct site orientation for new students, maintain the schedule of student assignments, and document competency levels on radiographic procedures.",
-            "Lead image critique sessions, provide ongoing feedback, and deliver remediation when student performance requires it.",
-            "Compile data and prepare periodic reports for the Clinical Coordinator, and take part in program meetings and accreditation and assessment activities.",
-        ],
+        preceptor_bullets,
     )
 
     job_entry(
@@ -365,16 +439,29 @@ def main():
     f.y += SECTION_GAP_BEFORE - ENTRY_GAP
 
     # ---- Projects ----
-    section_heading("PROJECTS")
+    first_project_desc = (
+        "Five production systems with live interactive demos. Policy-as-code gates, automated audit evidence with "
+        "Cosign signing and S3 Object Lock, HIPAA gap remediation on a live patient intake API, continuous "
+        "security baseline monitoring, and zero trust credential elimination."
+    )
+    first_project_tags = ["OPA/Rego", "Cosign", "OSCAL", "GuardDuty", "OIDC", "Terraform", "NIST 800-53", "HIPAA"]
+    fp_desc_lines = wrap_text(first_project_desc, FONT, BODY_SIZE, CONTENT_W)
+    fp_rows = 1
+    _row_w = 0
+    for tag in first_project_tags:
+        _tw = stringWidth(tag, FONT, TAG_SIZE) + 14
+        if _row_w and _row_w + 5 + _tw > CONTENT_W:
+            fp_rows += 1
+            _row_w = 0
+        _row_w += (5 if _row_w else 0) + _tw
+    section_heading("PROJECTS", project_total_height(fp_desc_lines, fp_rows))
 
     project_entry(
         "Compliance Engineering Platform",
         "chamb.dev/projects/compliance-platform.html",
         "https://chamb.dev/projects/compliance-platform.html",
-        "Five production systems with live interactive demos. Policy-as-code gates, automated audit evidence with "
-        "Cosign signing and S3 Object Lock, HIPAA gap remediation on a live patient intake API, continuous "
-        "security baseline monitoring, and zero trust credential elimination.",
-        ["OPA/Rego", "Cosign", "OSCAL", "GuardDuty", "OIDC", "Terraform", "NIST 800-53", "HIPAA"],
+        first_project_desc,
+        first_project_tags,
     )
 
     project_entry(
@@ -397,7 +484,7 @@ def main():
     f.y += SECTION_GAP_BEFORE - ENTRY_GAP
 
     # ---- Education ----
-    section_heading("EDUCATION")
+    section_heading("EDUCATION", edu_total_height(True) + 8)
     edu_entry(
         "M.S. Cybersecurity",
         "2025",
@@ -418,15 +505,13 @@ def main():
     f.y += SECTION_GAP_BEFORE - 8
 
     # ---- Certifications ----
-    section_heading("CERTIFICATIONS AND LICENSES")
+    section_heading("CERTIFICATIONS AND LICENSES", cert_total_height() + 6)
     cert_entry("R.T.(R) ARRT", "· Active", RED, "Registered Radiologic Technologist")
     cert_entry("AWS Cloud Practitioner", "· In Progress", MUTED, "Amazon Web Services")
     cert_entry("AWS Security Specialty", "· Planned", MUTED, "Amazon Web Services")
     f.y += SECTION_GAP_BEFORE - 6
 
     # ---- Skills ----
-    section_heading("TECHNICAL SKILLS")
-
     col_w = (CONTENT_W - 20) / 2
     col2_x = MARGIN + col_w + 20
 
@@ -445,19 +530,29 @@ def main():
         for label, text in groups:
             lines = wrap_text(text, FONT, SKILL_LABEL_SIZE, width)
             f.draw_text(x, SKILL_LABEL_SIZE, label, font=FONT_B, color=TEXT)
-            f.y += SKILL_LABEL_SIZE * LINE_SPACING
+            f.y += SKILL_LABEL_SIZE * HEADING_LINE_SPACING
             for line in lines:
                 f.draw_text(x, SKILL_LABEL_SIZE, line, color=MUTED)
-                f.y += SKILL_LABEL_SIZE * LINE_SPACING
+                f.y += SKILL_LABEL_SIZE * BODY_LINE_SPACING
             f.y += 6
         end_y = f.y
         f.y = start_y
         return end_y
 
-    max_lines_left = sum(1 + len(wrap_text(t, FONT, SKILL_LABEL_SIZE, col_w)) for _, t in left_groups) + len(left_groups)
-    max_lines_right = sum(1 + len(wrap_text(t, FONT, SKILL_LABEL_SIZE, col_w)) for _, t in right_groups) + len(right_groups)
-    est_h = max(max_lines_left, max_lines_right) * SKILL_LABEL_SIZE * LINE_SPACING
-    f.ensure_room(est_h)
+    def skill_col_height(groups, width):
+        h = 0
+        for _, text in groups:
+            lines = wrap_text(text, FONT, SKILL_LABEL_SIZE, width)
+            h += SKILL_LABEL_SIZE * HEADING_LINE_SPACING
+            h += len(lines) * SKILL_LABEL_SIZE * BODY_LINE_SPACING
+            h += 6
+        return h
+
+    est_h = max(
+        skill_col_height(left_groups, col_w),
+        skill_col_height(right_groups, col_w),
+    )
+    section_heading("TECHNICAL SKILLS", est_h)
 
     start_y = f.y
     end_left = render_skill_col(left_groups, MARGIN, col_w)
@@ -465,35 +560,19 @@ def main():
     end_right = render_skill_col(right_groups, col2_x, col_w)
     f.y = max(end_left, end_right)
 
-    # ---- Footer ----
-    f.y += 16
-    f.ensure_room(FOOTER_SIZE * 2)
-    f.hline(BORDER, 0.5)
-    f.y += 10
-    footer_text = "chamb.dev  |  github.com/chambsec  |  linkedin.com/in/chambsec"
-    total_w = stringWidth(footer_text, FONT, FOOTER_SIZE)
-    fx = (PAGE_W - total_w) / 2
-    f.c.setFont(FONT, FOOTER_SIZE)
-    f.c.setFillColorRGB(*MUTED)
-    f.c.drawString(fx, f.pdf_y(f.y + FOOTER_SIZE * 0.78), footer_text)
-
-    footer_links = [
-        ("chamb.dev", "https://chamb.dev"),
-        ("github.com/chambsec", "https://github.com/chambsec"),
-        ("linkedin.com/in/chambsec", "https://linkedin.com/in/chambsec"),
-    ]
-    sep2 = "  |  "
-    cx = fx
-    for i, (label, url) in enumerate(footer_links):
-        w = stringWidth(label, FONT, FOOTER_SIZE)
-        f.link(cx, f.y - FOOTER_SIZE, cx + w, f.y + 2, url)
-        cx += w
-        if i < len(footer_links) - 1:
-            cx += stringWidth(sep2, FONT, FOOTER_SIZE)
-
-    c.showPage()
+    f.finish()
     c.save()
-    print("Wrote", OUT_PATH)
+    return f.page_num
+
+
+def main():
+    # Pass 1: count total pages (discard output).
+    buf = io.BytesIO()
+    total_pages = render(None, buf)
+
+    # Pass 2: render the real file now that total page count is known.
+    render(total_pages, OUT_PATH)
+    print(f"Wrote {OUT_PATH} ({total_pages} pages)")
 
 
 if __name__ == "__main__":
