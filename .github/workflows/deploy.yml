@@ -32,6 +32,7 @@ jobs:
             --exclude "*.py" \
             --exclude "tfplan" \
             --exclude ".gitignore" \
+            --exclude ".gitattributes" \
             --exclude "README.md" \
             --exclude "*.md" \
             --delete
