@@ -507,8 +507,6 @@ def render(total_pages, dest):
     # ---- Certifications ----
     section_heading("CERTIFICATIONS AND LICENSES", cert_total_height() + 6)
     cert_entry("R.T.(R) ARRT", "· Active", RED, "Registered Radiologic Technologist")
-    cert_entry("AWS Cloud Practitioner", "· In Progress", MUTED, "Amazon Web Services")
-    cert_entry("AWS Security Specialty", "· Planned", MUTED, "Amazon Web Services")
     f.y += SECTION_GAP_BEFORE - 6
 
     # ---- Skills ----
